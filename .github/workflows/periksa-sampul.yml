@@ -1,0 +1,45 @@
+name: Periksa sampul editorial
+on:
+  pull_request:
+    paths:
+      - make_collage.py
+      - .github/workflows/periksa-sampul.yml
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Pillow
+      - name: Render album contoh dan periksa ukuran layar ponsel
+        run: |
+          mkdir -p preview
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+          from make_collage import build_cover, download_image, TEMPLATE, WIDTH, HEIGHT
+          template = download_image(TEMPLATE)
+          sizes = [(1480, 920), (640, 1180), (1080, 1080)]
+          photos = []
+          for i, (w, h) in enumerate(sizes):
+              photo = Image.new("RGB", (w, h), ["#47675e", "#786045", "#495d75"][i])
+              d = ImageDraw.Draw(photo)
+              d.rectangle((w//16,h//16,w-w//16,h-h//16),outline="white",width=6)
+              d.ellipse((w//2-h//10,h//2-h//10,w//2+h//10,h//2+h//10),fill="#dfca98")
+              d.text((w//2,h//2),str(i+1),fill="black",anchor="mm",font=ImageFont.truetype("DejaVuSans.ttf",38))
+              photos.append(photo)
+          for n in (1,2,3,6):
+              images = (photos + photos)[:n]
+              img = build_cover(images, "Menelusuri jejak sejarah di Sabang", template)
+              assert img.size == (WIDTH, HEIGHT) and img.mode == "RGB"
+              img.save(Path("preview") / f"sampul-{n}-foto.jpg",quality=94)
+              img.resize((360,450), Image.Resampling.LANCZOS).save(Path("preview") / f"ponsel-{n}-foto.png")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pratinjau-sampul-dan-ponsel
+          path: preview/
