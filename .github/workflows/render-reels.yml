@@ -3,64 +3,109 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'ID unik album'
+        description: ID unik album
         required: true
       urls_json:
-        description: 'JSON array URL foto Google Drive'
+        description: JSON array URL foto Google Drive
         required: true
       judul:
-        description: 'Judul kegiatan untuk banner kolase'
+        description: Judul kegiatan untuk sampul
         required: false
-        default: 'DOKUMENTASI KEGIATAN'
-
+        default: Dokumentasi kegiatan
+  pull_request:
+    paths:
+      - .github/workflows/render-reels.yml
 permissions:
-  contents: write
-
+  contents: read
 jobs:
   render:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install FFmpeg & Pillow
+      - uses: actions/checkout@v4
+      - name: Siapkan FFmpeg dan Pillow
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg jq curl fonts-dejavu-core
-          pip install pillow
-
-      - name: Generate Dynamic Collage
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python -m pip install Pillow
+      - name: Susun sampul, Story, dan frame video
         env:
-          RUN_ID: ${{ github.event.inputs.run_id }}
-          URLS_JSON: ${{ github.event.inputs.urls_json }}
-          JUDUL: ${{ github.event.inputs.judul }}
+          RUN_ID: ${{ inputs.run_id }}
+          URLS_JSON: ${{ inputs.urls_json }}
+          JUDUL: ${{ inputs.judul }}
+          PREVIEW: ${{ github.event_name == 'pull_request' }}
         run: |
-          python3 make_collage.py "$RUN_ID" "$URLS_JSON" "$JUDUL"
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          from PIL import Image, ImageChops, ImageDraw, ImageFont
+          from make_collage import build_cover, download_image, TEMPLATE, PAPER
 
-      - name: Download & Render Slideshow 9:16
+          preview = os.environ["PREVIEW"] == "true"
+          run_id = "preview" if preview else os.environ["RUN_ID"]
+          if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", run_id):
+              raise ValueError("ID album tidak valid")
+          title = "Uji dokumentasi kegiatan" if preview else (os.environ["JUDUL"] or "Dokumentasi kegiatan")
+          photos = ([Image.new("RGB", (1200, 800), "#4b7169"), Image.new("RGB", (800, 1200), "#805d47")]
+                    if preview else [download_image(u).convert("RGB") for u in json.loads(os.environ["URLS_JSON"])])
+          if not photos:
+              raise ValueError("Album kosong")
+          overlay = download_image(TEMPLATE)
+          output = Path("hasil")
+          output.mkdir(exist_ok=True)
+          frames = Path("frame-video")
+          frames.mkdir(exist_ok=True)
+          font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 33)
+
+          def vertical(cover):
+              canvas = Image.new("RGB", (1080, 1920), PAPER)
+              canvas.paste(cover, (0, 240))
+              draw = ImageDraw.Draw(canvas)
+              for y, line in [(1620, "#DANAINDONESIARAYA  #DanaAbadiKebudayaan"),
+                              (1670, "#KementerianKebudayaan  #LPDP")]:
+                  draw.text((540, y), line, font=font, fill="#202a28", anchor="mt")
+              assert ImageChops.difference(canvas.crop((0, 240, 1080, 1590)), cover).getbbox() is None
+              return canvas
+
+          cover = build_cover(photos[:3], title, overlay)
+          cover.save(output / f"kolase_{run_id}.jpg", quality=94, subsampling=0)
+          vertical(cover).save(output / f"story_{run_id}.jpg", quality=94, subsampling=0)
+          for i, photo in enumerate(photos):
+              slide = vertical(build_cover([photo], title, overlay))
+              slide.save(frames / f"{i:04d}.png")
+              if preview:
+                  slide.resize((360, 640), Image.Resampling.LANCZOS).save(output / f"ponsel-{i}.png")
+          PY
+      - name: Render Reels vertikal dan periksa seluruh durasi
         env:
-          URLS_JSON: ${{ github.event.inputs.urls_json }}
-          RUN_ID: ${{ github.event.inputs.run_id }}
+          RUN_ID: ${{ inputs.run_id || 'preview' }}
         run: |
-          mkdir -p /tmp/imgs
-          i=0
-          for url in $(echo "$URLS_JSON" | jq -r '.[]'); do
-            curl -L -s "$url" -o "/tmp/imgs/img_${i}.jpg"
-            i=$((i+1))
-          done
-          INPUTS=""
-          FILTERS=""
-          CONCAT=""
-          for idx in $(seq 0 $((i-1))); do
-            INPUTS="$INPUTS -loop 1 -t 3 -i /tmp/imgs/img_${idx}.jpg"
-            FILTERS="${FILTERS}[${idx}:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v${idx}];"
-            CONCAT="${CONCAT}[v${idx}]"
-          done
-          ffmpeg -y $INPUTS -filter_complex "${FILTERS}${CONCAT}concat=n=${i}:v=1:a=0,format=yuv420p[outv]" -map "[outv]" -c:v libx264 -movflags +faststart -r 30 "/tmp/reels_${RUN_ID}.mp4"
-
-      - name: Publish MP4 & Kolase ke GitHub Release
-        uses: softprops/action-gh-release@v2
+          ffmpeg -hide_banner -loglevel error -y -framerate 1/3 -i 'frame-video/%04d.png' -vf 'fps=30,format=yuv420p' -c:v libx264 -movflags +faststart "hasil/reels_${RUN_ID}.mp4"
+          frames=$(find frame-video -name '*.png' | wc -l)
+          test "$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "hasil/reels_${RUN_ID}.mp4")" -eq "$((90 * frames))"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
         with:
-          tag_name: reels-${{ github.event.inputs.run_id }}
-          files: |
-            /tmp/reels_${{ github.event.inputs.run_id }}.mp4
-            kolase_${{ github.event.inputs.run_id }}.jpg
+          name: pratinjau-logo-feed-story-reels
+          path: hasil/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: media-produksi
+          path: hasil/
+          retention-days: 1
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: render
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-produksi
+          path: hasil/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: reels-${{ inputs.run_id }}
+          files: hasil/*
+          fail_on_unmatched_files: true
